@@ -28,6 +28,12 @@
       "allowedPattern": "^subnet-[a-z0-9]{8,17}$",
       "description": "(Required) The subnet that has public network access to launch the MWAA runner EC2 instance."
     },
+    "InstanceProfileName": {
+      "type": "String",
+      "description": "(Optional) The name of an existing instance profile for the MWAA runner instance. The role name must start with mwaa-runner-. The role must trust ec2.amazonaws.com, have the AmazonSSMManagedInstanceCore managed policy attached, and allow s3:ListBucket on the bucket, and s3:GetObject and s3:PutObject on the bucket objects. Allow iam:PassRole on this role only. If you leave this empty, the automation creates a temporary role and instance profile.",
+      "default": "",
+      "allowedPattern": "^$|^[\\w+=,.@-]{1,128}$"
+    },
     "AutomationAssumeRole": {
       "type": "AWS::IAM::Role::Arn",
       "description": "(Optional) The Amazon Resource Name (ARN) of the AWS Identity and Access Management (IAM) role that allows Systems Manager Automation to perform the actions on your behalf. If no role is specified, Systems Manager Automation uses the permissions of the user that starts this runbook.",
@@ -74,7 +80,7 @@
     },
     {
       "name": "ValidateInput",
-      "description": "Validates the input parameters including IAM permissions, S3 bucket location and ownership, file existence, target Airflow version, and subnet public network access.",
+      "description": "Validates the input parameters including IAM permissions, S3 bucket location and ownership, file existence, target Airflow version, subnet public network access, and that the supplied instance profile (if provided) exists and has a role whose name starts with mwaa-runner-.",
       "action": "aws:executeScript",
       "timeoutSeconds": 300,
       "nextStep": "BranchOnValidationResult",
@@ -88,7 +94,8 @@
           "ConstraintsS3Key": "{{ ConstraintsFilePath }}",
           "AssumeRole": "{{ AutomationAssumeRole }}",
           "TargetVersion": "{{ TargetAirflowVersion }}",
-          "SubnetId": "{{ SubnetId }}"
+          "SubnetId": "{{ SubnetId }}",
+          "InstanceProfileName": "{{ InstanceProfileName }}"
         },
         "Handler": "validate_input.script_handler",
         "Runtime": "python3.11",
@@ -157,7 +164,7 @@
       ]
     },
     {
-      "description": "Create a CloudFormation stack including an IAM role, an instance profile, a security group and an MWAA runner EC2 instance.",
+      "description": "Create a CloudFormation stack including an IAM role and an instance profile (only when `InstanceProfileName` is not provided), a security group and an MWAA runner EC2 instance.",
       "name": "CreateMWAARunnerStack",
       "action": "aws:createStack",
       "timeoutSeconds": 900,
@@ -168,7 +175,7 @@
       "onFailure": "step:Cleanup",
       "inputs": {
         "StackName": "MWAA-Runner-{{ automation:EXECUTION_ID }}",
-        "TemplateBody": "{\n  \"AWSTemplateFormatVersion\": \"2010-09-09\",\n  \"Description\": \"Create IAM role, instance profile, and EC2 instance for MWAA runner\",\n  \"Parameters\": {\n    \"VpcId\": {\n      \"Type\": \"AWS::EC2::VPC::Id\",\n      \"Description\": \"VPC ID for the security group\"\n    },\n    \"SubnetId\": {\n      \"Type\": \"String\",\n      \"Description\": \"Subnet ID for the EC2 instance\"\n    },\n    \"S3BucketName\": {\n      \"Type\": \"String\",\n      \"Description\": \"Name of the S3 bucket for write access\"\n    },\n    \"ExecutionId\": {\n      \"Type\": \"String\",\n      \"Description\": \"Unique execution ID for resource naming\",\n      \"Default\": \"default\"\n    },\n    \"AmiId\": {\"Type\": \"AWS::EC2::Image::Id\", \"Description\": \"Latest AMI for Amazon Linux 2023\"}\n  },\n  \"Resources\": {\n    \"MWAAInstanceRole\": {\n      \"Type\": \"AWS::IAM::Role\",\n      \"Properties\": {\n        \"RoleName\": {\n          \"Fn::Sub\": \"mwaa-instance-role-${ExecutionId}\"\n        },\n        \"AssumeRolePolicyDocument\": {\n          \"Version\": \"2012-10-17\",\n          \"Statement\": [\n            {\n              \"Effect\": \"Allow\",\n              \"Principal\": {\n                \"Service\": \"ec2.amazonaws.com\"\n              },\n              \"Action\": \"sts:AssumeRole\"\n            }\n          ]\n        },\n        \"ManagedPolicyArns\": [\n          { \"Fn::Sub\": \"arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore\" }\n        ],\n        \"Policies\": [\n          {\n            \"PolicyName\": \"S3AccessPolicy\",\n            \"PolicyDocument\": {\n              \"Version\": \"2012-10-17\",\n              \"Statement\": [\n                {\n                  \"Sid\": \"ListBucket\",\n                  \"Effect\": \"Allow\",\n                  \"Action\": \"s3:ListBucket\",\n                  \"Resource\": [\n                    {\n                      \"Fn::Sub\": \"arn:${AWS::Partition}:s3:::${S3BucketName}\"\n                    }\n                  ]\n                },\n                {\n                  \"Sid\": \"ReadWriteObjectActions\",\n                  \"Effect\": \"Allow\",\n                  \"Action\": [\"s3:GetObject\", \"s3:PutObject\"],\n                  \"Resource\": {\n                    \"Fn::Sub\": \"arn:${AWS::Partition}:s3:::${S3BucketName}/*\"\n                  }\n                }\n              ]\n            }\n          }\n        ]\n      }\n    },\n    \"MWAAInstanceProfile\": {\n      \"Type\": \"AWS::IAM::InstanceProfile\",\n      \"Properties\": {\n        \"InstanceProfileName\": {\n          \"Fn::Sub\": \"mwaa-instance-profile-${ExecutionId}\"\n        },\n        \"Roles\": [\n          {\n            \"Ref\": \"MWAAInstanceRole\"\n          }\n        ]\n      }\n    },\n    \"MWAASecurityGroup\": {\n      \"Type\": \"AWS::EC2::SecurityGroup\",\n      \"Properties\": {\n        \"GroupDescription\": \"Security group for MWAA runner instance - allows HTTPS outbound\",\n        \"GroupName\": {\n          \"Fn::Sub\": \"mwaa-runner-sg-${ExecutionId}\"\n        },\n        \"VpcId\": {\n          \"Ref\": \"VpcId\"\n        },\n        \"SecurityGroupEgress\": [\n          {\n            \"IpProtocol\": \"tcp\",\n            \"FromPort\": 443,\n            \"ToPort\": 443,\n            \"CidrIp\": \"0.0.0.0/0\",\n            \"Description\": \"Allow HTTPS outbound traffic\"\n          }\n        ],\n        \"Tags\": [\n          {\n            \"Key\": \"Name\",\n            \"Value\": {\n              \"Fn::Sub\": \"mwaa-runner-sg-${ExecutionId}\"\n            }\n          },\n          {\n            \"Key\": \"CreatedBy\",\n            \"Value\": \"AWSSupport-ValidateMWAADependencies\"\n          }\n        ]\n      }\n    },\n    \"MWAARunnerInstance\": {\n      \"Type\": \"AWS::EC2::Instance\",\n      \"DependsOn\": \"MWAAInstanceProfile\",\n      \"Properties\": {\n        \"ImageId\": {\"Ref\": \"AmiId\"},\n        \"InstanceType\": \"t3.large\",\n        \"Monitoring\": true,\n        \"NetworkInterfaces\": [\n          {\n            \"DeviceIndex\": \"0\",\n            \"SubnetId\": { \"Ref\": \"SubnetId\" },\n            \"AssociatePublicIpAddress\": true,\n            \"GroupSet\": [{ \"Ref\": \"MWAASecurityGroup\" }]\n          }\n        ],\n        \"BlockDeviceMappings\": [\n          {\n            \"DeviceName\": \"/dev/xvda\",\n            \"Ebs\": {\n              \"VolumeSize\": 50,\n              \"VolumeType\": \"gp3\",\n              \"Encrypted\": true\n            }\n          }\n        ],\n        \"EbsOptimized\": true,\n        \"IamInstanceProfile\": {\n          \"Ref\": \"MWAAInstanceProfile\"\n        },\n        \"UserData\": {\n          \"Fn::Base64\": \"#!/bin/bash\\ndnf install -y git\\ndnf install -y docker\\nsystemctl start docker\\nsystemctl enable docker.service\"\n        },\n        \"MetadataOptions\":\n          {\n            \"HttpTokens\": \"required\"\n          },\n        \"Tags\": [\n          {\n            \"Key\": \"Name\",\n            \"Value\": {\n              \"Fn::Sub\": \"mwaa-runner-${ExecutionId}\"\n            }\n          },\n          {\n            \"Key\": \"CreatedBy\",\n            \"Value\": \"AWSSupport-ValidateMWAADependencies\"\n          }\n        ]\n      }\n    }\n  },\n  \"Outputs\": {\n    \"InstanceId\": {\n      \"Description\": \"ID of the created EC2 instance\",\n      \"Value\": {\n        \"Ref\": \"MWAARunnerInstance\"\n      }\n    }\n  }\n}",
+        "TemplateBody": "{\n  \"AWSTemplateFormatVersion\": \"2010-09-09\",\n  \"Description\": \"Create a security group, an EC2 instance, and optionally an IAM role and instance profile for MWAA runner\",\n  \"Parameters\": {\n    \"VpcId\": {\n      \"Type\": \"AWS::EC2::VPC::Id\",\n      \"Description\": \"VPC ID for the security group\"\n    },\n    \"SubnetId\": {\n      \"Type\": \"String\",\n      \"Description\": \"Subnet ID for the EC2 instance\"\n    },\n    \"S3BucketName\": {\n      \"Type\": \"String\",\n      \"Description\": \"Name of the S3 bucket for write access\"\n    },\n    \"ExecutionId\": {\n      \"Type\": \"String\",\n      \"Description\": \"Unique execution ID for resource naming\",\n      \"Default\": \"default\"\n    },\n    \"AmiId\": {\"Type\": \"AWS::EC2::Image::Id\", \"Description\": \"Latest AMI for Amazon Linux 2023\"},\n    \"InstanceProfileName\": {\n      \"Type\": \"String\",\n      \"Description\": \"Name of an existing instance profile for the EC2 instance. If empty, a role and instance profile are created\",\n      \"Default\": \"\"\n    }\n  },\n  \"Conditions\": {\n    \"CreateInstanceProfile\": {\n      \"Fn::Equals\": [\n        {\n          \"Ref\": \"InstanceProfileName\"\n        },\n        \"\"\n      ]\n    }\n  },\n  \"Resources\": {\n    \"MWAAInstanceRole\": {\n      \"Type\": \"AWS::IAM::Role\",\n      \"Condition\": \"CreateInstanceProfile\",\n      \"Properties\": {\n        \"RoleName\": {\n          \"Fn::Sub\": \"mwaa-instance-role-${ExecutionId}\"\n        },\n        \"AssumeRolePolicyDocument\": {\n          \"Version\": \"2012-10-17\",\n          \"Statement\": [\n            {\n              \"Effect\": \"Allow\",\n              \"Principal\": {\n                \"Service\": \"ec2.amazonaws.com\"\n              },\n              \"Action\": \"sts:AssumeRole\"\n            }\n          ]\n        },\n        \"ManagedPolicyArns\": [\n          { \"Fn::Sub\": \"arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore\" }\n        ],\n        \"Policies\": [\n          {\n            \"PolicyName\": \"S3AccessPolicy\",\n            \"PolicyDocument\": {\n              \"Version\": \"2012-10-17\",\n              \"Statement\": [\n                {\n                  \"Sid\": \"ListBucket\",\n                  \"Effect\": \"Allow\",\n                  \"Action\": \"s3:ListBucket\",\n                  \"Resource\": [\n                    {\n                      \"Fn::Sub\": \"arn:${AWS::Partition}:s3:::${S3BucketName}\"\n                    }\n                  ]\n                },\n                {\n                  \"Sid\": \"ReadWriteObjectActions\",\n                  \"Effect\": \"Allow\",\n                  \"Action\": [\"s3:GetObject\", \"s3:PutObject\"],\n                  \"Resource\": {\n                    \"Fn::Sub\": \"arn:${AWS::Partition}:s3:::${S3BucketName}/*\"\n                  }\n                }\n              ]\n            }\n          }\n        ]\n      }\n    },\n    \"MWAAInstanceProfile\": {\n      \"Type\": \"AWS::IAM::InstanceProfile\",\n      \"Condition\": \"CreateInstanceProfile\",\n      \"Properties\": {\n        \"InstanceProfileName\": {\n          \"Fn::Sub\": \"mwaa-instance-profile-${ExecutionId}\"\n        },\n        \"Roles\": [\n          {\n            \"Ref\": \"MWAAInstanceRole\"\n          }\n        ]\n      }\n    },\n    \"MWAASecurityGroup\": {\n      \"Type\": \"AWS::EC2::SecurityGroup\",\n      \"Properties\": {\n        \"GroupDescription\": \"Security group for MWAA runner instance - allows HTTPS outbound\",\n        \"GroupName\": {\n          \"Fn::Sub\": \"mwaa-runner-sg-${ExecutionId}\"\n        },\n        \"VpcId\": {\n          \"Ref\": \"VpcId\"\n        },\n        \"SecurityGroupEgress\": [\n          {\n            \"IpProtocol\": \"tcp\",\n            \"FromPort\": 443,\n            \"ToPort\": 443,\n            \"CidrIp\": \"0.0.0.0/0\",\n            \"Description\": \"Allow HTTPS outbound traffic\"\n          }\n        ],\n        \"Tags\": [\n          {\n            \"Key\": \"Name\",\n            \"Value\": {\n              \"Fn::Sub\": \"mwaa-runner-sg-${ExecutionId}\"\n            }\n          },\n          {\n            \"Key\": \"CreatedBy\",\n            \"Value\": \"AWSSupport-ValidateMWAADependencies\"\n          }\n        ]\n      }\n    },\n    \"MWAARunnerInstance\": {\n      \"Type\": \"AWS::EC2::Instance\",\n      \"Properties\": {\n        \"ImageId\": {\"Ref\": \"AmiId\"},\n        \"InstanceType\": \"t3.large\",\n        \"Monitoring\": true,\n        \"NetworkInterfaces\": [\n          {\n            \"DeviceIndex\": \"0\",\n            \"SubnetId\": { \"Ref\": \"SubnetId\" },\n            \"AssociatePublicIpAddress\": true,\n            \"GroupSet\": [{ \"Ref\": \"MWAASecurityGroup\" }]\n          }\n        ],\n        \"BlockDeviceMappings\": [\n          {\n            \"DeviceName\": \"/dev/xvda\",\n            \"Ebs\": {\n              \"VolumeSize\": 50,\n              \"VolumeType\": \"gp3\",\n              \"Encrypted\": true\n            }\n          }\n        ],\n        \"EbsOptimized\": true,\n        \"IamInstanceProfile\": {\n          \"Fn::If\": [\n            \"CreateInstanceProfile\",\n            {\n              \"Ref\": \"MWAAInstanceProfile\"\n            },\n            {\n              \"Ref\": \"InstanceProfileName\"\n            }\n          ]\n        },\n        \"UserData\": {\n          \"Fn::Base64\": \"#!/bin/bash\\ndnf install -y git\\ndnf install -y docker\\nsystemctl start docker\\nsystemctl enable docker.service\"\n        },\n        \"MetadataOptions\":\n          {\n            \"HttpTokens\": \"required\",\n            \"HttpPutResponseHopLimit\": 1\n          },\n        \"Tags\": [\n          {\n            \"Key\": \"Name\",\n            \"Value\": {\n              \"Fn::Sub\": \"mwaa-runner-${ExecutionId}\"\n            }\n          },\n          {\n            \"Key\": \"CreatedBy\",\n            \"Value\": \"AWSSupport-ValidateMWAADependencies\"\n          }\n        ]\n      }\n    }\n  },\n  \"Outputs\": {\n    \"InstanceId\": {\n      \"Description\": \"ID of the created EC2 instance\",\n      \"Value\": {\n        \"Ref\": \"MWAARunnerInstance\"\n      }\n    }\n  }\n}",
         "Capabilities": [
           "CAPABILITY_NAMED_IAM"
         ],
@@ -192,6 +199,10 @@
           {
             "ParameterKey": "AmiId",
             "ParameterValue": "{{ GetLatestAMI.AmiId }}"
+          },
+          {
+            "ParameterKey": "InstanceProfileName",
+            "ParameterValue": "{{ InstanceProfileName }}"
           }
         ],
         "Tags": [
@@ -313,6 +324,9 @@
             "S3_OUTPUT_PREFIX=\"AWSSupport-ValidateMWAADependencies/${EXECUTION_ID}\"",
             "AIRFLOW_VERSION=\"{{ TargetAirflowVersion }}\"",
             "MAX_ITERATIONS=20",
+            "# Exit codes of ./run.sh test-requirements (match upstream mwaa/validation/report.py)",
+            "TEST_REQUIREMENTS_OK=0",
+            "TEST_REQUIREMENTS_FAILED=2",
             "",
             "# Output files",
             "ERROR_LOG=~/error_log.txt",
@@ -513,6 +527,10 @@
             "        local custom_path",
             "        # Extract path whether quoted (--constraint \"/path\") or unquoted (--constraint /path)",
             "        custom_path=$(grep -oE -- '--constraint[[:space:]]+\"?/[^\"[:space:]]+\"?' ./requirements/requirements.txt | sed -E 's/--constraint[[:space:]]+\"?([^\"]+)\"?/\\1/' | head -1)",
+            "        if ! [[ \"$custom_path\" =~ ^/[A-Za-z0-9._/-]+$ ]]; then",
+            "            log \"✗ ERROR: The custom constraints path in the requirements file contains unsupported characters. Please use a path with only letters, numbers, periods, underscores, hyphens and slashes, and run the automation again.\"",
+            "            exit 1",
+            "        fi",
             "        log \"Custom constraint detected: ${custom_path}\"",
             "        ORIGINAL_CONSTRAINT_PATH=\"$custom_path\"",
             "",
@@ -697,9 +715,10 @@
             "    ./run.sh test-requirements >> \"$FULL_LOG\" 2>&1  # First run - warm up environment",
             "    sleep 5",
             "    ./run.sh test-requirements > \"$VALIDATION_OUTPUT\" 2>&1  # Second run - capture for parsing",
+            "    local run_status=$?",
             "    cat \"$VALIDATION_OUTPUT\" >> \"$FULL_LOG\"",
             "",
-            "    if ! grep -q 'Finished testing requirements' \"$VALIDATION_OUTPUT\"; then",
+            "    if [ \"$run_status\" -ne \"$TEST_REQUIREMENTS_OK\" ] && [ \"$run_status\" -ne \"$TEST_REQUIREMENTS_FAILED\" ]; then",
             "        log \"✗ ERROR: Validation did not complete. Check the full log for details.\"",
             "        print_error_context",
             "        exit 1",
@@ -711,7 +730,7 @@
             "        iteration=$((iteration + 1))",
             "",
             "        # Extract error messages",
-            "        awk '/ERROR:/ {found=1} found {print} /Finished testing requirements/ {if(found) exit}' \"$VALIDATION_OUTPUT\" | \\",
+            "        awk '/ERROR:/ {found=1} found {print}' \"$VALIDATION_OUTPUT\" | \\",
             "            sed -E 's/^[^ ]+ +\\| \\[[^]]+\\] \\{[^}]+\\} [A-Z]+ - //' | \\",
             "            awk '!seen[$0]++' > \"$EXTRACTED_LOG\"",
             "",
@@ -722,6 +741,10 @@
             "                cat \"$EXTRACTED_LOG\"",
             "                echo \"\" ",
             "            } >> \"$ERROR_LOG\"",
+            "        elif [ \"$run_status\" -eq \"$TEST_REQUIREMENTS_FAILED\" ]; then",
+            "            log \"✗ ERROR: Validation did not complete. Check the full log for details.\"",
+            "            print_error_context",
+            "            exit 1",
             "        else",
             "            log \"✓ All requirements validated successfully after ${iteration} iteration(s)\"",
             "            validation_succeeded=true",
@@ -750,9 +773,10 @@
             "",
             "        # Re-validate",
             "        ./run.sh test-requirements > \"$VALIDATION_OUTPUT\" 2>&1",
+            "        run_status=$?",
             "        cat \"$VALIDATION_OUTPUT\" >> \"$FULL_LOG\"",
             "",
-            "        if ! grep -q 'Finished testing requirements' \"$VALIDATION_OUTPUT\"; then",
+            "        if [ \"$run_status\" -ne \"$TEST_REQUIREMENTS_OK\" ] && [ \"$run_status\" -ne \"$TEST_REQUIREMENTS_FAILED\" ]; then",
             "            log \"✗ ERROR: Validation did not complete. Check the full log for details.\"",
             "            print_error_context",
             "            exit 1",
@@ -803,12 +827,21 @@
             "    mkdir -p \"$plugins_dir\"",
             "",
             "    log \"Downloading wheel files...\"",
-            "    local pip_args=(-r \"$new_req\" -d \"$plugins_dir\")",
-            "    if [ -n \"$constraint_arg\" ]; then",
+            "    # pip runs the build code of source packages from the requirements file. Run it in the",
+            "    # MWAA image on the bridge network, where the instance hop limit of 1 blocks access to",
+            "    # the instance metadata service, so that code can't get the instance role credentials.",
+            "    local mounts=(-v \"${new_req}:/work/requirements-plugins.txt:ro\" -v \"${plugins_dir}:/out\")",
+            "    local pip_args=(-r /work/requirements-plugins.txt -d /out)",
+            "    if [ \"$constraint_arg\" = \"./requirements/constraints.txt\" ]; then",
+            "        mounts+=(-v \"$PWD/requirements/constraints.txt:/work/constraints.txt:ro\")",
+            "        pip_args+=(-c /work/constraints.txt)",
+            "    elif [ -n \"$constraint_arg\" ]; then",
             "        pip_args+=(-c \"$constraint_arg\")",
             "    fi",
             "",
-            "    if python\"${PYTHON_VERSION}\" -m pip download \"${pip_args[@]}\" >> \"$FULL_LOG\" 2>&1; then",
+            "    if docker run --rm --entrypoint python3 --user \"$(id -u):$(id -g)\" -e AWS_EC2_METADATA_DISABLED=true -e HOME=/tmp \\",
+            "        \"${mounts[@]}\" \"amazon-mwaa-docker-images/airflow:${AIRFLOW_VERSION}-dev\" \\",
+            "        -m pip download \"${pip_args[@]}\" >> \"$FULL_LOG\" 2>&1; then",
             "        log \"✓ Wheel files downloaded\"",
             "    else",
             "        log \"⚠ Some wheel files may have failed to download\"",
@@ -1005,7 +1038,7 @@
     },
     "attachment.zip": {
       "checksums": {
-        "SHA256": "785ac4b9aef033f7990f4853b636c514f601ce582d5562c889502bf1f7322ee8"
+        "SHA256": "371ac33b60e00d6ff50b301bcb1feb62599784bc90b5eabbed6e9bd1fd5a9778"
       }
     }
   }

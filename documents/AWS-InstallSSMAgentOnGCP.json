@@ -5,7 +5,7 @@
   "files": {
     "attachments.zip": {
       "checksums": {
-        "sha256": "37fab884ee7721c764b8180643af5eb5dbe68e9e904b7d3cecadf3d9d235e1eb"
+        "sha256": "771d78aac78170c59d89b2f513654d3cfad3b85536850c63e22794bb124a70c5"
       }
     }
   },
@@ -36,7 +36,7 @@
     },
     "GCPRegions": {
       "type": "StringList",
-      "description": "(Optional) The Google Cloud regions the OS policy orchestrator is scoped to, for example us-central1. Each region is expanded into its zones. If unspecified, the orchestrator covers every zone of every project in scope.",
+      "description": "(Optional) The Google Cloud regions the OS policy orchestrator is scoped to, for example us-central1. Each region is expanded into its zones. If unspecified, the orchestrator covers every zone that currently holds virtual machines.",
       "default": [],
       "maxItems": 50,
       "allowedPattern": "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
@@ -83,6 +83,53 @@
   },
   "mainSteps": [
     {
+      "name": "ResolveTargetFilters",
+      "action": "aws:executeScript",
+      "onFailure": "Abort",
+      "isCritical": true,
+      "timeoutSeconds": 600,
+      "description": "Builds the CloudConnector target filter that the SetupAndActivation and VerifyVMStatus steps fan out over. It resolves the projects from GCPProjectIds (or the Cloud Connector when none are given) and the zones from GCPRegions (or the zones that currently hold virtual machines), and restricts the filter to them so the fan-outs only reach virtual machines in that scope. The same projects and zones are handed to ApplyOSPolicy so the OS policy orchestrator covers the same set.",
+      "inputs": {
+        "Runtime": "python3.12",
+        "Handler": "resolve_target_filters",
+        "Attachment": "attachments.zip",
+        "InputPayload": {
+          "cloud_connector_id": "{{ CloudConnector }}",
+          "project_ids": "{{ GCPProjectIds }}",
+          "regions": "{{ GCPRegions }}",
+          "automation_assume_role_arn": "{{ AutomationAssumeRole }}"
+        },
+        "Script": "import json\n\nfrom ssm_gcp.providers import DependencyManager\nboto3_version, botocore_version, google_auth_version = DependencyManager.setup()\nfrom ssm_gcp.exceptions import ValidationException\nfrom ssm_gcp.providers import (\n    connector_project_filter,\n    credential_source,\n    expand_regions_to_zones,\n    list_vm_zones,\n    resolve_cloud_connector_config,\n    resolve_gcp_credentials,\n    resolve_target_projects,\n)\nfrom ssm_gcp.policy.orchestrator_builder import home_project_number\n\nDOCUMENT_NAME = 'AWS-InstallSSMAgentOnGCP'\n\ndef resolve_target_filters(events, context):\n    \"\"\"Build the CloudConnector target filters for the fan-out steps.\"\"\"\n    ssm_region = context.get('global:REGION')\n    if not ssm_region:\n        raise ValueError(\"Could not determine the AWS Region for this automation execution.\")\n\n    cloud_connector_id = events.get(\"cloud_connector_id\")\n    requested_project_ids = events.get(\"project_ids\") or []\n    requested_regions = events.get(\"regions\") or []\n    automation_assume_role_arn = events.get(\"automation_assume_role_arn\")\n\n    if not cloud_connector_id:\n        raise ValueError(\"The CloudConnector parameter is required but was not provided.\")\n\n    config = resolve_cloud_connector_config(\n        cloud_connector_id=cloud_connector_id,\n        ssm_region=ssm_region,\n    )\n    organization_id = config[\"organization_id\"] or \"\"\n    scope_projects = resolve_target_projects(config, requested_project_ids)\n\n    credentials = resolve_gcp_credentials(\n        config,\n        automation_assume_role_arn=automation_assume_role_arn,\n        role_session_name=DOCUMENT_NAME,\n    )\n\n    zone_lookup_project = \"\"\n    if requested_regions:\n        zone_lookup_project = (\n            (scope_projects[0] if scope_projects else \"\")\n            or home_project_number(config[\"workload_identity_pool_provider\"])\n        )\n        if not zone_lookup_project:\n            raise ValidationException(\n                \"GCPRegions narrows this automation to particular Google Cloud \"\n                \"regions, and resolving a region's zones requires a project to \"\n                \"read them from. The Cloud Connector names no project, and its \"\n                \"workload identity pool provider is not a resource name of the \"\n                \"form projects/{project-number}/locations/global/\"\n                \"workloadIdentityPools/{pool-id}/providers/{provider-id}. \"\n                \"Reconfigure the Cloud Connector to name a project, or with \"\n                \"the full resource name of its workload identity pool provider.\"\n            )\n        scope_locations = expand_regions_to_zones(\n            zone_lookup_project, requested_regions, credentials\n        )\n    else:\n        if organization_id and not scope_projects:\n            cloudasset_scopes = [\"organizations/\" + organization_id]\n        else:\n            cloudasset_scopes = [\"projects/\" + scope_project for scope_project in scope_projects]\n\n        discovered_zones = set()\n        for cloudasset_scope in cloudasset_scopes:\n            discovered_zones.update(list_vm_zones(cloudasset_scope, credentials))\n        scope_locations = list(discovered_zones)\n\n    project_filter = connector_project_filter(config, scope_projects)\n    setup_filter = {\n        \"cloudConnectorId\": cloud_connector_id,\n        \"ssmManagedNodeFilter\": \"UNMANAGED\",\n        \"gcpProjects\": project_filter,\n        \"zones\": scope_locations,\n    }\n    verify_filter = {\n        \"cloudConnectorId\": cloud_connector_id,\n        \"excludesLabels\": [\"ssm-managed\"],\n        \"gcpProjects\": project_filter,\n        \"zones\": scope_locations,\n    }\n\n    return {\n        \"setup_target_filter\": json.dumps(setup_filter, separators=(\",\", \":\")),\n        \"verify_target_filter\": json.dumps(verify_filter, separators=(\",\", \":\")),\n        \"scope_projects\": json.dumps(project_filter, separators=(\",\", \":\")),\n        \"scope_locations\": json.dumps(scope_locations, separators=(\",\", \":\")),\n        \"aws_log\": {\n            \"boto3_version\": boto3_version,\n            \"botocore_version\": botocore_version,\n            \"google_auth_version\": google_auth_version,\n            \"credential_source\": credential_source(),\n            \"project_count\": str(len(requested_project_ids)),\n            \"scope_project_count\": str(len(scope_projects)),\n            \"region_count\": str(len(requested_regions)),\n            \"zone_lookup_project\": zone_lookup_project,\n            \"scope_location_count\": str(len(scope_locations)),\n        },\n    }"
+      },
+      "outputs": [
+        {
+          "Name": "SetupTargetFilter",
+          "Selector": "$.Payload.setup_target_filter",
+          "Type": "String"
+        },
+        {
+          "Name": "VerifyTargetFilter",
+          "Selector": "$.Payload.verify_target_filter",
+          "Type": "String"
+        },
+        {
+          "Name": "ScopeProjects",
+          "Selector": "$.Payload.scope_projects",
+          "Type": "String"
+        },
+        {
+          "Name": "ScopeLocations",
+          "Selector": "$.Payload.scope_locations",
+          "Type": "String"
+        },
+        {
+          "Name": "AWSLog",
+          "Selector": "$.Payload.aws_log",
+          "Type": "StringMap"
+        }
+      ]
+    },
+    {
       "name": "SetupAndActivation",
       "action": "aws:executeAutomation",
       "onFailure": "Continue",
@@ -101,7 +148,7 @@
           {
             "Key": "CloudConnector",
             "Values": [
-              "{\"cloudConnectorId\":\"{{ CloudConnector }}\",\"ssmManagedNodeFilter\":\"UNMANAGED\"}"
+              "{{ ResolveTargetFilters.SetupTargetFilter }}"
             ]
           }
         ]
@@ -149,8 +196,8 @@
         "DocumentName": "AWS-InstallSSMAgentOnGCP-ApplyOSPolicy",
         "RuntimeParameters": {
           "CloudConnector": "{{ CloudConnector }}",
-          "GCPProjectIds": "{{ GCPProjectIds }}",
-          "GCPRegions": "{{ GCPRegions }}",
+          "ScopeProjects": "{{ ResolveTargetFilters.ScopeProjects }}",
+          "ScopeZones": "{{ ResolveTargetFilters.ScopeLocations }}",
           "RolloutPercentage": "{{ RolloutPercentage }}",
           "RolloutWaitTime": "{{ RolloutWaitTime }}",
           "ForceReinstall": "{{ ForceReinstall }}",
@@ -177,7 +224,7 @@
           {
             "Key": "CloudConnector",
             "Values": [
-              "{\"cloudConnectorId\":\"{{ CloudConnector }}\",\"excludesLabels\":[\"ssm-managed\"]}"
+              "{{ ResolveTargetFilters.VerifyTargetFilter }}"
             ]
           }
         ]
