@@ -1,5 +1,5 @@
 {
-  "description": "The **AWSSupport-TroubleshootMWAAEnvironmentCreation** helps you diagnose Amazon Managed Workflows for Apache Airflow (Amazon MWAA) environment creation failures by performing comprehensive checks on AWS Identity and Access Management (IAM) execution role permissions, AWS Key Management Service (AWS KMS) key policies, Amazon CloudWatch log groups, network configuration (subnets, security groups, NACLs, routes), service endpoint connectivity, and Amazon S3 bucket settings along with documented reasons on a best effort basis to help identify the failure. The execution role evaluation includes the role's permissions boundary. Important: This runbook does not check the VPC Endpoint policies.",
+  "description": "The **AWSSupport-TroubleshootMWAAEnvironmentCreation** helps you diagnose Amazon Managed Workflows for Apache Airflow (Amazon MWAA) environment creation failures by performing comprehensive checks on AWS Identity and Access Management (IAM) execution role permissions, AWS Key Management Service (AWS KMS) key policies, Amazon CloudWatch log groups, network configuration (subnets, security groups, NACLs, routes), service endpoint connectivity, and Amazon S3 bucket settings along with documented reasons on a best effort basis to help identify the failure. The execution role evaluation includes the role's permissions boundary, and the runbook checks whether the Amazon S3 and Amazon SQS VPC endpoint policies allow the requests the environment makes.",
   "schemaVersion": "0.3",
   "assumeRole": "{{ AutomationAssumeRole }}",
   "parameters": {
@@ -45,6 +45,11 @@
         {
           "Name": "SourceBucketArn",
           "Selector": "$.Environment.SourceBucketArn",
+          "Type": "String"
+        },
+        {
+          "Name": "DagS3Path",
+          "Selector": "$.Environment.DagS3Path",
           "Type": "String"
         },
         {
@@ -297,7 +302,7 @@
       "name": "GetRequiredEndPointsDetails",
       "action": "aws:executeScript",
       "description": "Retrieves the services' endpoints utilized by the MWAA environment.",
-      "nextStep": "CheckNetworkConfiguration",
+      "nextStep": "CheckVpcEndpointPolicies",
       "onFailure": "Continue",
       "timeoutSeconds": 300,
       "maxAttempts": 3,
@@ -319,6 +324,34 @@
         {
           "Name": "VpcId",
           "Selector": "$.Payload.vpc_id",
+          "Type": "String"
+        }
+      ]
+    },
+    {
+      "name": "CheckVpcEndpointPolicies",
+      "action": "aws:executeScript",
+      "description": "Checks whether the Amazon S3 and Amazon SQS VPC endpoint policies in the MWAA environment's VPC allow the requests the environment makes, including requests to the MWAA-owned Celery queue.",
+      "nextStep": "CheckNetworkConfiguration",
+      "onFailure": "Continue",
+      "timeoutSeconds": 300,
+      "maxAttempts": 3,
+      "inputs": {
+        "InputPayload": {
+          "VpcId": "{{GetRequiredEndPointsDetails.VpcId}}",
+          "ExecutionRoleArn": "{{GetMWAAEnvironmentDetails.ExecutionRoleArn}}",
+          "SourceBucketArn": "{{GetMWAAEnvironmentDetails.SourceBucketArn}}",
+          "DagS3Path": "{{GetMWAAEnvironmentDetails.DagS3Path}}",
+          "SubnetsIds": "{{GetMWAAEnvironmentDetails.SubnetIds}}"
+        },
+        "Handler": "check_vpc_endpoint_policies.check_vpc_endpoint_policies",
+        "Runtime": "python3.11",
+        "Attachment": "attachments.zip"
+      },
+      "outputs": [
+        {
+          "Name": "VpcEndpointPoliciesEvaluation",
+          "Selector": "$.Payload",
           "Type": "String"
         }
       ]
@@ -445,6 +478,7 @@
           "SubnetsEvaluation": "{{CheckNetworkConfiguration.SubnetsEvaluation}}",
           "AzDiversityEvaluation": "{{CheckNetworkConfiguration.AzDiversityEvaluation}}",
           "ConnectivityEvaluation": "{{CheckEndpointsConnectivity.ConnectivityEvaluation}}",
+          "VpcEndpointPoliciesEvaluation": "{{CheckVpcEndpointPolicies.VpcEndpointPoliciesEvaluation}}",
           "S3BlockPublicAccessEvaluation": "{{CheckS3BlockPublicAccess.S3BlockPublicAccessEvaluation}}"
         },
         "Handler": "generate_report.generate_report",
@@ -466,7 +500,7 @@
   "files": {
     "attachments.zip": {
       "checksums": {
-        "SHA256": "5a1cdf1c2caa61f68fc53d8c9ef6933d2872d949d378b463331c697476f8c74a"
+        "SHA256": "87cc5cf215f7dcc1f236e6c741c87390654bd047db4978e773e90b24b92fdcad"
       }
     }
   }
